@@ -189,6 +189,28 @@ def test_razer_reopens_and_resends_when_the_session_is_refused(chroma, caplog):
     assert "session lost" in caplog.text
 
 
+def test_razer_opens_new_sessions_while_each_new_one_refuses(chroma):
+    # A new session host can crash at once (its random port is reserved). Each new session
+    # gets a new port, so the backend keeps opening until one works, up to the limit.
+    backend = razer()
+    backend.show(solid(RED))
+    chroma.refuse_puts = razer_chroma.DEFAULT_REOPEN_ATTEMPTS
+    backend.show(solid(BLUE))
+    assert chroma.methods().count(("POST", BASE_URL)) == 1 + razer_chroma.DEFAULT_REOPEN_ATTEMPTS
+    assert chroma.calls[-1][:3] == ("PUT", f"{SESSION_URI}/mouse", static(BLUE))
+
+
+def test_razer_gives_up_after_the_reopen_limit_and_release_sends_nothing(chroma):
+    backend = razer()
+    backend.show(solid(RED))
+    chroma.refuse_puts = razer_chroma.DEFAULT_REOPEN_ATTEMPTS + 1
+    with pytest.raises(urllib.error.URLError):
+        backend.show(solid(BLUE))
+    assert chroma.methods().count(("POST", BASE_URL)) == 1 + razer_chroma.DEFAULT_REOPEN_ATTEMPTS
+    backend.release()  # the session is gone: no DELETE that waits on a dead port
+    assert ("DELETE", SESSION_URI) not in chroma.methods()
+
+
 def test_razer_does_not_reopen_on_a_timeout(chroma):
     # A timeout is not a lost session: a reopen could hang too, so the backend retry gap handles it.
     backend = razer()

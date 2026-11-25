@@ -23,6 +23,10 @@ STATIC_EFFECT = "CHROMA_STATIC"
 CUSTOM_EFFECT = "CHROMA_CUSTOM"
 KEYBOARD = "keyboard"
 KEYBOARD_ROWS, KEYBOARD_COLUMNS = 6, 22  # the Chroma keyboard grid
+# The Chroma SDK host of a new session listens on a random port. When Windows reserved that
+# port (Hyper-V, WSL or Docker take port blocks), the host crashes and the session refuses.
+# A new session gets a new port, so the backend opens a new one this many times.
+DEFAULT_REOPEN_ATTEMPTS = 3
 
 
 def _connection_lost(error: BaseException) -> bool:
@@ -40,6 +44,7 @@ class RazerChromaBackend:
     heartbeat_interval_s: float
     init_delay_s: float
     timeout_s: float
+    reopen_attempts: int = DEFAULT_REOPEN_ATTEMPTS
     name: str = "razer_chroma"
     _uri: str | None = field(default=None, repr=False)
     _last: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -74,18 +79,24 @@ class RazerChromaBackend:
         return {"effect": STATIC_EFFECT, "param": {"color": frame.color().to_bgr_int()}}
 
     def show(self, frame: Frame) -> None:
-        try:
-            self._send(frame)
-        except OSError as error:
-            if self._uri is None or not _connection_lost(error):
-                raise
-            # The Chroma SDK recycles the session port; a refused or reset connection means the
-            # session is gone. Drop it without a DELETE (that would block on the dead port) and
-            # reopen once, so a lost session does not blank the LEDs for the whole retry gap. A
-            # second failure falls through to the backend retry gap.
-            log.info("Razer Chroma session lost (%s): reopening", error)
-            self._uri, self._last = None, {}
-            self._send(frame)
+        reopens = 0
+        while True:
+            try:
+                self._send(frame)
+                return
+            except OSError as error:
+                if self._uri is None or not _connection_lost(error):
+                    raise
+                # A refused or reset connection means the session is gone. Drop it without a
+                # DELETE (that would block on the dead port) and open a new one, so a lost
+                # session does not blank the LEDs for the whole retry gap. After the last
+                # attempt the error goes to the backend retry gap, and release() sends nothing.
+                self._uri, self._last = None, {}
+                if reopens >= self.reopen_attempts:
+                    raise
+                reopens += 1
+                log.info("Razer Chroma session lost (%s): reopening (%d of %d)",
+                         error, reopens, self.reopen_attempts)
 
     def _send(self, frame: Frame) -> None:
         self._acquire()
@@ -126,4 +137,5 @@ def _create(options: dict[str, Any]) -> RazerChromaBackend:
         heartbeat_interval_s=float(options["heartbeat_interval_s"]),
         init_delay_s=float(options["init_delay_s"]),
         timeout_s=float(options["timeout_s"]),
+        reopen_attempts=int(options.get("reopen_attempts", DEFAULT_REOPEN_ATTEMPTS)),
     )

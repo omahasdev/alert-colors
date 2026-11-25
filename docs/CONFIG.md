@@ -312,6 +312,7 @@ folder, the Windows system folder and the SDK folder, never from the folders in
 | `heartbeat_interval_s` | Required | Send a heartbeat this often. The SDK closes a session after 15 s without requests |
 | `init_delay_s` | Required | Wait this long after a new session, before the first effect |
 | `timeout_s` | Required | The time limit for each step of one request to the SDK. The connection and the answer end after 3 times this value |
+| `reopen_attempts` | 3 | When a session refuses a connection, open a new session at once this many times before the backend retry gap. The SDK gives each session a random port, and its host stops when Windows reserved that port |
 
 ## `[tuning]`: the configurator file
 
