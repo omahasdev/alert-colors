@@ -224,7 +224,8 @@ The default `[[failover.sources]]` list is empty. The shipped config has one
 backup, `ubilling`, that takes `oblast_name`. A backup whose place variable is
 empty is not used.
 
-HTTP 429 never switches. A refused token (HTTP 401 or 403) switches at once,
+HTTP 429 never switches: the source in use, also a backup, keeps its last
+status for up to `after_s`. A refused token (HTTP 401 or 403) switches at once,
 and that source is skipped for `retry_max_s`. The app tries the first source
 again after each skip time, and goes back to it when it works.
 

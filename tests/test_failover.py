@@ -120,6 +120,54 @@ def test_the_primary_is_used_again_when_it_works():
     assert fetch_at(source, clock, AFTER_S + 2 * RETRY_S) is PARTIAL
 
 
+
+THREAT = AlertStatus(coverage=Coverage.FULL, kinds=frozenset({"threat"}), source="second")
+
+
+def make_chain(first_results, second_results):
+    """A primary that is down and two fallbacks with a different level each."""
+    clock = {"t": 0.0}
+    primary = FakeSource("primary", [DOWN])
+    first, second = FakeSource("first", first_results), FakeSource("second", second_results)
+    source = FailoverSource(Member(primary), [Member(first), Member(second)],
+                            after_s=AFTER_S, retry_s=RETRY_S, retry_max_s=RETRY_MAX_S,
+                            monotonic=lambda: clock["t"])
+    with pytest.raises(TimeoutError):
+        fetch_at(source, clock, 0)
+    return source, first, second, clock
+
+
+def test_http_429_of_the_fallback_in_use_never_switches_to_the_next_fallback():
+    """A 429 at every second request of the fallback in use: the scene stays, no flashes."""
+    limited = RateLimitedError(None)
+    source, first, second, clock = make_chain([FULL, limited] * 10, [THREAT])
+    assert fetch_at(source, clock, AFTER_S) is FULL
+    for t in range(1, 10):
+        try:
+            assert fetch_at(source, clock, AFTER_S + t) is FULL
+        except RateLimitedError:
+            pass  # the daemon keeps the last status of the fallback
+    assert second.calls == 0
+
+
+def test_a_short_outage_of_the_fallback_in_use_does_not_switch():
+    source, first, second, clock = make_chain([FULL, DOWN, FULL], [THREAT])
+    assert fetch_at(source, clock, AFTER_S) is FULL
+    with pytest.raises(TimeoutError):
+        fetch_at(source, clock, AFTER_S + 1)
+    with pytest.raises(AllSourcesFailedError):  # the fallback is skipped for retry_s
+        fetch_at(source, clock, AFTER_S + 5)
+    assert fetch_at(source, clock, AFTER_S + 1 + RETRY_S) is FULL
+    assert second.calls == 0
+
+
+def test_the_next_fallback_is_used_after_after_s_without_data_of_the_fallback_in_use():
+    source, first, second, clock = make_chain([FULL, DOWN], [THREAT])
+    assert fetch_at(source, clock, AFTER_S) is FULL
+    with pytest.raises(TimeoutError):
+        fetch_at(source, clock, AFTER_S + 1)
+    assert fetch_at(source, clock, 2 * AFTER_S) is THREAT
+
 def test_all_sources_down_raises():
     source, primary, fallback, clock = make([DOWN], [DOWN])
     with pytest.raises(TimeoutError):

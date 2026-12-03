@@ -10,6 +10,10 @@ Rules:
   An HTTP 429 or one timeout does not switch: the daemon keeps the last
   primary status. A switch on each 429 would change the scene often, because
   a fallback can have a different level (oblast) than the primary (community).
+- The fallback in use keeps the same rule: an HTTP 429 or one timeout of it
+  does not switch to the next fallback while it had success in the last
+  `after_s`. Two fallbacks with different levels give different scenes, so a
+  switch on each 429 of one makes the LEDs flash between two scenes.
 - After a failure that is not HTTP 429, a source is skipped for `retry_s`,
   doubled after each failure in a row, up to `retry_max_s`. Thus a primary
   source that times out does not delay each poll by its timeout.
@@ -160,21 +164,20 @@ class FailoverSource:
         if since_ok < self.after_s and not self.primary.refused:
             # Too early to switch: the daemon keeps the last status of the primary
             # and logs the error.
-            offline = self._end_round(failed, [self.primary], now, log_primary=False)
+            offline = self._end_round(failed, [self.primary], now, quiet=self.primary)
             if primary_error is not None:
-                if isinstance(primary_error, RateLimitedError) and self.fallbacks and primary_error.retry_after_s:
-                    # The primary keeps its wait (its skip). The daemon polls again when the
-                    # fallbacks may take over, not after the whole wait of the primary.
-                    wait_s = min(primary_error.retry_after_s, self.after_s - since_ok)
-                    raise RateLimitedError(wait_s) from primary_error
-                raise primary_error
+                raise self._hold_error(primary_error, since_ok)
             raise AllSourcesFailedError(errors[0], no_network=offline)
-        for member in self.fallbacks:
+        for index, member in enumerate(self.fallbacks, start=1):
             if (fresh := member.fresh(now)) is not None:
                 self._end_round(failed, None, now)
                 return self._use(member, fresh, since_ok)
             if now < member.skip_until:
                 errors.append(f"{member.name}: skipped after an error")
+                if self._holds(member, now):  # its skip is short: wait for it, no switch
+                    offline = self._end_round(failed, self.members[:index + 1], now)
+                    raise AllSourcesFailedError(errors[-1], no_network=offline,
+                                                rate_limited=member.kind == RATE_LIMITED)
                 continue
             if pick is not None and member is not pick:
                 waived.append(member)
@@ -183,9 +186,17 @@ class FailoverSource:
             member.last_try = now
             try:
                 status = self._success(member, member.source.fetch(), now)
-            except Exception as error:  # noqa: BLE001  try the next fallback
+            except Exception as error:  # noqa: BLE001  keep this fallback or try the next one
                 failed.append((member, error, self._failure(member, error, now)))
                 errors.append(f"{member.name}: {error}")
+                if self._holds(member, now):
+                    # The daemon keeps the last status of this fallback and logs the error.
+                    # members[:index + 1]: the primary and the fallbacks up to this one.
+                    self._end_round(failed, self.members[:index + 1], now, quiet=member)
+                    held = self._hold_error(error, now - member.last_ok)
+                    if held is error:
+                        raise  # the same error: keep its traceback
+                    raise held from error
                 if member.kind not in OFFLINE_KINDS:
                     pick = None  # a server answered: the network works, so the round goes on
                 continue
@@ -214,6 +225,22 @@ class FailoverSource:
                                     no_network=offline,
                                     rate_limited=any(m.kind == RATE_LIMITED for m in self.members))
 
+    def _holds(self, member: Member, now: float) -> bool:
+        """`member` is the fallback in use and had data in the last after_s: its failure
+        does not switch to the next fallback (the module rules)."""
+        return (member.name == self._active and member is not self.primary and not member.refused
+                and member.last_ok is not None and now - member.last_ok < self.after_s)
+
+    def _hold_error(self, error: Exception, since_ok: float) -> Exception:
+        """The error for the daemon while the source in use is kept. After HTTP 429, the
+        source keeps its wait (its skip), but the daemon polls again when the next source
+        may take over, not after the whole wait."""
+        if isinstance(error, RateLimitedError) and self.fallbacks and error.retry_after_s:
+            limited = RateLimitedError(min(error.retry_after_s, self.after_s - since_ok))
+            limited.__cause__ = error
+            return limited
+        return error
+
     def _offline_pick(self, now: float) -> Member | None:
         """The due source that was fetched least recently (the primary first on a tie)."""
         due = [m for m in self.members if now >= m.skip_until and not m.refused]
@@ -227,9 +254,10 @@ class FailoverSource:
                 and any(m.kind == NO_NETWORK for m in counted))
 
     def _end_round(self, failed: list[tuple[Member, Exception, str | None]],
-                   considered: Sequence[Member] | None, now: float, log_primary: bool = True) -> bool:
+                   considered: Sequence[Member] | None, now: float, quiet: Member | None = None) -> bool:
         """Apply the offline rule, then log the failures. Returns True for an offline round.
-        `considered`: the members without data in this round; None when a member gave data."""
+        `considered`: the members without data in this round; None when a member gave data.
+        `quiet`: the member whose error goes to the daemon, which logs it."""
         offline = considered is not None and self._is_offline(considered)
         if considered is None or len(considered) == len(self.members):
             # Only a round of all sources says "offline". A round of the primary
@@ -253,8 +281,8 @@ class FailoverSource:
                 # an offline round (for example only the primary host is dead and a fallback
                 # works), each failure is logged.
                 continue
-            if member is self.primary and not log_primary:
-                continue  # the daemon logs this error of the primary
+            if member is quiet:
+                continue  # the daemon logs this error
             log.warning("source %s failed: %s (next try in %.0f s)", member.name, error,
                         member.skip_until - now)
         return offline

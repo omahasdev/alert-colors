@@ -46,7 +46,8 @@ The app puts the best working data first:
 
 The app reads the first source. It uses the next one only when the first
 source had no data for `after_s` (30 s), or at once when the server refused
-the token. HTTP 429 never switches. The app tries the first source again at
+the token. HTTP 429 never switches, also not from one backup to the next
+(two backups with different levels give different scenes). The app tries the first source again at
 intervals, and goes back to it when it works. The log shows `using fallback
 <name>` and `<name> works again`.
 
