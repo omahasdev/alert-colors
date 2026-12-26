@@ -12,6 +12,7 @@ The app runs elevated, and the response comes from the network. So:
 
 from __future__ import annotations
 
+import _thread
 import datetime
 import errno
 import functools
@@ -29,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -380,6 +382,31 @@ class _DeadlineSockets:
                 pass  # closed already
 
 
+class _DeadlineTimer:
+    """Calls `function` after `delay_s`, unless cancel() comes first.
+
+    Not threading.Timer: its start() waits without a limit until the new thread reports that
+    it runs. When Windows is out of memory, the new thread can end before that report, and the
+    caller (the poller or a backend worker) then hangs until the app restarts. This start()
+    never waits: it raises when Windows refuses the thread. A thread that ends too early only
+    loses the deadline of one request, and the socket timeout still limits each read.
+    """
+
+    def __init__(self, delay_s: float, function: Callable[[], object]) -> None:
+        self._delay_s, self._function = delay_s, function
+        self._cancelled = threading.Event()
+
+    def start(self) -> None:
+        _thread.start_new_thread(self._run, ())
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def _run(self) -> None:
+        if not self._cancelled.wait(self._delay_s):
+            self._function()
+
+
 # The in-flight requests, so another thread (the network watcher) can stop a hung fetch.
 _active_lock = threading.Lock()
 _active_requests: set[_DeadlineSockets] = set()
@@ -551,14 +578,13 @@ def request_json(
     connect_timeout = timeout_s if not cap else min(timeout_s, cap)
     total_deadline = timeout_s * REQUEST_DEADLINE_FACTOR
     deadline = _DeadlineSockets(read_timeout=timeout_s if cap else None)
-    timer = threading.Timer(total_deadline, deadline.shut_down)
-    timer.daemon = True
+    timer = _DeadlineTimer(total_deadline, deadline.shut_down)
+    times["prestart"] = time.monotonic()
+    timer.start()  # before the request is registered: an error here leaves nothing behind
+    times["started"] = time.monotonic()
     _request.sockets = deadline
     with _active_lock:
         _active_requests.add(deadline)
-    times["prestart"] = time.monotonic()
-    timer.start()
-    times["started"] = time.monotonic()  # Thread.start() waits for the new thread, so it needs the GIL
     try:
         with _opener_for(url, policy).open(req, timeout=connect_timeout) as response:
             times["opened"] = time.monotonic()
@@ -595,8 +621,8 @@ def local_request_json(url: str, **kwargs: Any) -> Any:
 
 
 # A healthy local request is milliseconds. A request slower than this gets a phase breakdown
-# in the log, so a stall shows where the time went: name resolution, the Timer start (which
-# waits for a new thread, so a long wait means the GIL is held), the open, or the read.
+# in the log, so a stall shows where the time went: name resolution, the start of the deadline
+# thread, the open, or the read.
 SLOW_REQUEST_LOG_S = 1.0
 
 
@@ -612,7 +638,7 @@ def _log_slow_request(url: str, total_deadline: float, times: dict[str, float | 
     host = urllib.parse.urlsplit(url).netloc.rpartition("@")[2] or url
     opened, read_done = times["opened"], times["read_done"]
     resolve = times["checked"] - times["start"]
-    thread_start = times["started"] - times["prestart"]  # a long wait here means the GIL is held
+    thread_start = times["started"] - times["prestart"]
     open_s = (opened if opened is not None else end) - times["started"]
     read_s = 0.0 if opened is None else (read_done if read_done is not None else end) - opened
     # The Timer should fire total_deadline after it started. A Timer that fires much later, or

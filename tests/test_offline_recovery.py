@@ -1,8 +1,10 @@
 """Fast recovery after a network outage."""
+import _thread
 import copy
 import errno
 import logging
 import socket
+import sys
 import threading
 import tomllib
 import urllib.error
@@ -1132,7 +1134,7 @@ def test_a_body_that_completes_just_as_the_deadline_fires_is_still_a_timeout(mon
 
     class FiredTimer:
         def __init__(self, delay, function):
-            self.function, self.daemon = function, False
+            self.function = function
 
         def start(self):
             self.function()  # the deadline passes at once
@@ -1141,9 +1143,64 @@ def test_a_body_that_completes_just_as_the_deadline_fires_is_still_a_timeout(mon
             pass
 
     monkeypatch.setattr(http, "_opener_for", lambda url, policy: Opener())
-    monkeypatch.setattr(http.threading, "Timer", FiredTimer)
+    monkeypatch.setattr(http, "_DeadlineTimer", FiredTimer)
     with pytest.raises(TimeoutError, match="no complete answer"):
         http.local_request_json("http://127.0.0.1:9/", timeout_s=2)
+
+
+# ---- low memory: a deadline thread that does not start ---------------------------
+def answer_once(body=b'{"ok": true}'):
+    """A loopback server that gives one full answer. Returns its port and a close function."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return  # closed without a request
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], server.close
+
+
+def test_a_deadline_thread_that_dies_at_its_start_does_not_hang_the_request(monkeypatch):
+    """Out of memory, a new thread can end before it runs any code of the app. The request must
+    still return: a hung request stops a backend or the poller until the app restarts."""
+    def no_memory(*_args):
+        raise MemoryError
+
+    port, close = answer_once()
+    monkeypatch.setattr(threading.Thread, "_bootstrap_inner", no_memory)  # each new Thread dies at once
+    monkeypatch.setattr(http._DeadlineTimer, "_run", no_memory)
+    monkeypatch.setattr(sys, "unraisablehook", lambda _info: None)
+    result, done = {}, threading.Event()
+
+    def fetch():
+        result["answer"] = http.local_request_json(f"http://127.0.0.1:{port}/", timeout_s=TIMEOUT_S)
+        done.set()
+
+    _thread.start_new_thread(fetch, ())  # not a Thread: those die here
+    try:
+        assert done.wait(TIMEOUT_S * http.REQUEST_DEADLINE_FACTOR + 2)
+        assert result["answer"] == {"ok": True}
+    finally:
+        close()
+
+
+def test_a_refused_deadline_thread_is_an_error_and_leaves_no_request_behind(monkeypatch):
+    """The caller gets the error and retries later; the next request starts clean."""
+    def refuse(*_args):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(http._thread, "start_new_thread", refuse)
+        with pytest.raises(RuntimeError, match="new thread"):
+            http.local_request_json("http://127.0.0.1:9/", timeout_s=TIMEOUT_S)
+    assert not http._active_requests
+    assert getattr(http._request, "sockets", None) is None
 
 
 # ---- a network change stops a hung fetch at once --------------------------------
