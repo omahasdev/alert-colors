@@ -21,13 +21,15 @@ import struct
 import logging
 import os
 import sys
+import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
 from .. import machine_paths
 from ..frame import Frame
-from .base import BACKENDS
+from .base import BACKENDS, DEFAULT_RECLAIM_AFTER_WAKE_S
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +38,8 @@ BITS_PER_BYTE, POINTER_BITS_64 = 8, 64
 MACHINE_CLASSES = r"SOFTWARE\Classes"  # under HKEY_LOCAL_MACHINE: only admins can write
 USER_CLASSES = r"Software\Classes"  # under HKEY_CURRENT_USER: any process of the user can write
 ALL_DEVICE_TYPES = 0
+# After a connect, look for late devices at each reclaim for this long.
+LATE_DEVICES_S = DEFAULT_RECLAIM_AFTER_WAKE_S
 RELEASE_FLAGS = 0
 COINIT_MULTITHREADED = 0
 RPC_E_CHANGED_MODE = -2147417850
@@ -422,6 +426,8 @@ class AuraSdkBackend:
     _sdk: Any = field(default=None, repr=False)
     _devices: list[Any] = field(default_factory=list, repr=False)
     _controlling: bool = False
+    _settled: bool = False  # the devices are known: reclaim() scans no more
+    _connected_at: float = 0.0  # monotonic
     _last: dict[str, tuple[int, ...]] = field(default_factory=dict, repr=False)
     # Set when the SDK used type information that is not the one of HKLM: the loaded SDK
     # keeps it, so no new connect until the app restarts.
@@ -450,6 +456,7 @@ class AuraSdkBackend:
                 self._types = TypeCheck(machine_type_libraries(PROG_ID))
             self._sdk = self._checked("the SDK", win32com.client.Dispatch(machine_instance(PROG_ID)))
             self._enumerate()  # the first scan, and a check of each device before its use
+            self._connected_at = time.monotonic()
         except Exception:
             self._forget()
             raise
@@ -474,6 +481,7 @@ class AuraSdkBackend:
         """After an SDK error: drop the SDK object and its devices, so that the next
         show() connects again (a LightingService restart kills the old object)."""
         self._sdk, self._devices, self._controlling, self._last = None, [], False, {}
+        self._settled = False
 
     def _acquire(self) -> None:
         if self._controlling:
@@ -481,17 +489,35 @@ class AuraSdkBackend:
         sdk = self._connect()
         try:
             sdk.SwitchMode()
-            self._devices = [d for d in self._enumerate() if self._wanted(d.Name)]
-            for device in self._devices:  # show() calls through these: check them all now
-                lights = self._checked(f"the lights of {device.Name}", device.Lights)
-                for index in range(lights.Count):
-                    self._checked(f"light {index} of {device.Name}", lights.Item(index))
+            self._devices = self._wanted_devices()
         except Exception:
             self._forget()
             raise
         self._controlling = True
         self._last = {}
-        log.info("Aura control taken: %s", ", ".join(d.Name for d in self._devices) or "no devices")
+        if self._devices:
+            log.info("Aura control taken: %s", ", ".join(d.Name for d in self._devices))
+        else:
+            log.warning("Aura control taken: no devices. The app scans again when it takes the LEDs again")
+
+    def _wanted_devices(self) -> list[Any]:
+        devices = [d for d in self._enumerate() if self._wanted(d.Name)]
+        for device in devices:  # show() calls through these: check them all now
+            lights = self._checked(f"the lights of {device.Name}", device.Lights)
+            for index in range(lights.Count):
+                self._checked(f"light {index} of {device.Name}", lights.Item(index))
+        return devices
+
+    def _scan_again(self) -> None:
+        """At logon, the vendor service can report its devices late. So scan at each reclaim for
+        LATE_DEVICES_S, then until a scan finds nothing new, and while there is no device at
+        all. Not forever: the vendor log files grow with each call."""
+        devices = self._wanted_devices()
+        if Counter(d.Name for d in devices) - Counter(d.Name for d in self._devices):
+            log.info("Aura found more devices: %s", ", ".join(d.Name for d in devices))
+            self._devices = devices
+        elif devices and time.monotonic() - self._connected_at >= LATE_DEVICES_S:
+            self._settled = True
 
     def _enumerate(self) -> list[Any]:
         collection = self._checked("the device list", self._sdk.Enumerate(ALL_DEVICE_TYPES))
@@ -529,6 +555,8 @@ class AuraSdkBackend:
             return  # the next show() takes control anyway
         try:
             self._sdk.SwitchMode()
+            if not self._settled:
+                self._scan_again()
         except Exception:
             self._forget()  # the next show() connects again
             raise

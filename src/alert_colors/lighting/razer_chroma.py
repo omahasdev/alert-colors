@@ -2,16 +2,19 @@
 
 Protocol: POST app info to the base URL -> session `uri`. PUT static effects
 to `{uri}/{device}`. The session closes if no request arrives within the SDK
-timeout, so the backend sends a heartbeat. DELETE `{uri}` ends the session and
-gives the devices back to Synapse.
+timeout, so the backend sends each effect again at the heartbeat interval. This
+also colors a device that connected again: the SDK keeps the session when a
+device leaves USB, and reports nothing when it comes back. DELETE `{uri}` ends
+the session and gives the devices back to Synapse.
 """
 
 from __future__ import annotations
 
 import logging
 import time
+import urllib.error
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from ..frame import Frame
 from ..http import local_request_json
@@ -21,6 +24,7 @@ log = logging.getLogger(__name__)
 
 STATIC_EFFECT = "CHROMA_STATIC"
 CUSTOM_EFFECT = "CHROMA_CUSTOM"
+RESULT_OK = 0  # the `result` of a PUT; other values are Windows error codes
 KEYBOARD = "keyboard"
 KEYBOARD_ROWS, KEYBOARD_COLUMNS = 6, 22  # the Chroma keyboard grid
 # The Chroma SDK host of a new session listens on a random port. When Windows reserved that
@@ -36,8 +40,13 @@ def _connection_lost(error: BaseException) -> bool:
     return isinstance(reason, ConnectionError)
 
 
+class AbandonedError(RuntimeError):
+    """A new backend object replaced this one while its call was hung."""
+
+
 @dataclass
 class RazerChromaBackend:
+    replace_when_hung: ClassVar[bool] = True  # the SDK closes the session of a hung thread itself
     url: str
     devices: list[str]
     app_title: str
@@ -48,7 +57,10 @@ class RazerChromaBackend:
     name: str = "razer_chroma"
     _uri: str | None = field(default=None, repr=False)
     _last: dict[str, Any] = field(default_factory=dict, repr=False)
+    _sent_at: dict[str, float] = field(default_factory=dict, repr=False)  # monotonic, for each device
     _last_request: float = 0.0
+    _abandoned: bool = field(default=False, repr=False)
+    _problems: dict[str, str] = field(default_factory=dict, repr=False)  # device -> the logged problem
 
     def _acquire(self) -> None:
         if self._uri is not None:
@@ -60,15 +72,52 @@ class RazerChromaBackend:
             "device_supported": self.devices,
             "category": "application",
         }
+        self._check_in_charge()
         session = local_request_json(self.url, method="POST", body=app, timeout_s=self.timeout_s)
         self._uri = session["uri"]
+        if self._abandoned:
+            self.release()  # a session that came late must not cover the one of the new object
+            self._check_in_charge()
         self._last = {}
         time.sleep(self.init_delay_s)  # the SDK ignores effects sent right after init
         log.info("Razer Chroma session opened: %s", self._uri)
 
-    def _put(self, path: str, body: Any = None) -> None:
-        local_request_json(f"{self._uri}/{path}", method="PUT", body=body, timeout_s=self.timeout_s)
+    def abandon(self) -> None:
+        """Another thread: a new object has the devices now. A request that is on its way can
+        still arrive; the new object sends its colors again at the heartbeat interval."""
+        self._abandoned = True
+
+    def _check_in_charge(self) -> None:
+        if self._abandoned:
+            raise AbandonedError("replaced after a hang")
+
+    def _put(self, path: str, body: Any = None) -> Any:
+        self._check_in_charge()
+        answer = local_request_json(f"{self._uri}/{path}", method="PUT", body=body, timeout_s=self.timeout_s)
         self._last_request = time.monotonic()
+        return answer
+
+    def _put_effect(self, device: str, effect: dict[str, Any]) -> urllib.error.HTTPError | None:
+        """Send an effect. A problem of one device (an HTTP error, or a result code in a normal
+        answer) is logged when it changes, and never stops the other devices: a device that
+        is not connected is normal. The next try comes at the heartbeat interval."""
+        refused = None
+        try:
+            answer = self._put(device, effect)
+            result = answer.get("result", RESULT_OK) if isinstance(answer, dict) else RESULT_OK
+            problem = None if result == RESULT_OK else f"result {result}"
+        except urllib.error.HTTPError as error:
+            self._last_request = time.monotonic()  # the server answered
+            refused, problem = error, str(error)
+        if problem != self._problems.get(device):
+            if problem is None:
+                del self._problems[device]
+                log.info("Razer %s works again", device)
+            else:
+                self._problems[device] = problem
+                log.warning("Razer %s does not take the color: %s (next try in %ss)",
+                            device, problem, self.heartbeat_interval_s)
+        return refused
 
     @staticmethod
     def _effect(frame: Frame, device: str) -> dict[str, Any]:
@@ -100,15 +149,23 @@ class RazerChromaBackend:
 
     def _send(self, frame: Frame) -> None:
         self._acquire()
-        sent = False
+        sent, refused = False, []
         for device in self.devices:
             effect = self._effect(frame, device)
-            if effect != self._last.get(device):
-                self._put(device, effect)
-                self._last[device] = effect
+            # The time counts for each device: an effect that changes on one device must not
+            # keep a device with a steady color from getting it again.
+            if effect != self._last.get(device) or self._heartbeat_due(self._sent_at[device]):
+                if (error := self._put_effect(device, effect)) is not None:
+                    refused.append(error)
+                self._last[device], self._sent_at[device] = effect, self._last_request
                 sent = True
-        if not sent and time.monotonic() - self._last_request >= self.heartbeat_interval_s:
+        if refused and len(refused) == len(self.devices):
+            raise refused[0]  # the server refuses everything: the session is not usable
+        if not sent and self._heartbeat_due(self._last_request):  # no devices: keep the session
             self._put("heartbeat")
+
+    def _heartbeat_due(self, last: float) -> bool:
+        return time.monotonic() - last >= self.heartbeat_interval_s
 
     def reclaim(self) -> None:
         self._last = {}  # send the effects again with the next frame

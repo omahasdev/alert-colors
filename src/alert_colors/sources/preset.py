@@ -40,10 +40,12 @@ class Token:
 
 
 TOKENS: dict[str, Token] = {}  # preset name -> its token
+# The presets that know only the oblast: an alert anywhere in it is a full alert for them.
+OBLAST_LEVEL: set[str] = set()
 
 
 def register_preset(name: str, defaults: dict[str, Any], aliases: Mapping[str, str] | None = None,
-                    token: Token | None = None) -> None:
+                    token: Token | None = None, oblast_level: bool = False) -> None:
     """`aliases` = {preset variable: shared variable}: a missing preset variable takes
     the value of the shared variable of [source.vars], which `setup.cmd region`
     writes. Thus the place is chosen one time for all sources. A variable that
@@ -63,5 +65,7 @@ def register_preset(name: str, defaults: dict[str, Any], aliases: Mapping[str, s
         return source
 
     SOURCES.register(name)(factory)
+    if oblast_level:
+        OBLAST_LEVEL.add(name)
     if token is not None:
         TOKENS[name] = token

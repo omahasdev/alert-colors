@@ -141,7 +141,8 @@ class FakeSdk:
 def test_aura_reclaim_switches_mode_and_sends_unchanged_colors_again():
     device = FakeDevice("Mainboard", 4)
     sdk = FakeSdk()
-    backend = AuraSdkBackend(include=["*"], _sdk=sdk, _devices=[device], _controlling=True)
+    backend = AuraSdkBackend(include=["*"], _sdk=sdk, _devices=[device], _controlling=True,
+                             _settled=True)
     frame = Frame(Solid(RED), 0.0)
     backend.show(frame)
     backend.show(frame)

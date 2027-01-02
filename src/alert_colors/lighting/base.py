@@ -18,6 +18,10 @@ class LightingBackend(Protocol):
     """
 
     name: str
+    # Optional class attribute `replace_when_hung = True`: when a call hangs, the app may
+    # leave it and continue with a new backend object (see supervisor.py). Only for a backend
+    # whose old session ends on its own. Without it, a hang is only logged. Such a backend has
+    # `abandon()` too: after it, the old object sends nothing more, also in the middle of a call.
 
     def show(self, frame: Frame) -> None: ...
 
@@ -36,5 +40,8 @@ class LightingBackend(Protocol):
         """Human-readable list of the devices this backend controls."""
         ...
 
+
+# The ASUS service can apply its profile, or report its devices, some seconds after an event.
+DEFAULT_RECLAIM_AFTER_WAKE_S = 60.0
 
 BACKENDS: Registry[LightingBackend] = Registry("lighting backend")

@@ -38,4 +38,4 @@ DEFAULTS = {
     "time": {"format": "iso", "timezone": "Europe/Kyiv"},
 }
 
-register_preset("alerts_com_ua", DEFAULTS)
+register_preset("alerts_com_ua", DEFAULTS, oblast_level=True)

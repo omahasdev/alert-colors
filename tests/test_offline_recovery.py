@@ -1226,7 +1226,8 @@ def test_a_network_change_aborts_a_hung_request_without_its_deadline():
     def fetch():
         start = time.monotonic()
         try:
-            http.local_request_json(f"http://127.0.0.1:{port}/", timeout_s=30)  # deadline 90 s
+            http.request_json(f"http://127.0.0.1:{port}/", timeout_s=30,  # deadline 90 s
+                              policy=http.NetworkPolicy(allow_http=True, allow_private_network=True))
         except Exception as error:  # noqa: BLE001
             result["error"] = error
         result["elapsed"] = time.monotonic() - start

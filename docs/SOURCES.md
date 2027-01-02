@@ -61,7 +61,9 @@ alerts.in.ua are the same numbers as the region IDs of ukrainealarm.com
 same place). So no service needs its own IDs.
 
 To change the order, or the poll interval of a service, see
-[`[failover]`](CONFIG.md#failover-the-order-of-the-sources).
+[`[failover]`](CONFIG.md#failover-the-order-of-the-sources). With `cross_check`
+in that table, the app also compares two services, because a server can answer
+normally with old data.
 
 ## Save a token
 

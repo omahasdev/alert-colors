@@ -47,6 +47,12 @@ class UnsafeRequestError(ValueError):
     """The request breaks a network rule (scheme, address, redirect, size)."""
 
 
+class PrivateAnswerError(UnsafeRequestError):
+    """DNS gave a private address for a host name. During an internet outage, many routers
+    answer each name with their own address, so this counts as "no network". The request
+    is refused all the same."""
+
+
 HTTP_TOO_MANY_REQUESTS = 429
 
 
@@ -89,12 +95,13 @@ def _chain(error: BaseException | None) -> list[BaseException]:
 
 
 def no_network(error: BaseException) -> bool:
-    """True when the request never left this PC: the host name did not resolve,
-    or the network is down or unreachable. No server got the request, so a quick
-    retry puts no load on a server. A timeout or a refused connection is not in
-    this group: a server can be slow or down."""
+    """True when the request never left this PC: the host name did not resolve
+    (or only to a private address, see PrivateAnswerError), or the network is down
+    or unreachable. No server got the request, so a quick retry puts no load on a
+    server. A timeout or a refused connection is not in this group: a server can
+    be slow or down."""
     for item in _chain(error):
-        if isinstance(item, (NameResolutionError, socket.gaierror)):
+        if isinstance(item, (NameResolutionError, PrivateAnswerError, socket.gaierror)):
             return True
         if isinstance(item, OSError) and not isinstance(item, urllib.error.HTTPError) and (
                 item.errno in _NO_ROUTE_ERRNOS or getattr(item, "winerror", None) in _NO_ROUTE_ERRNOS):
@@ -407,7 +414,8 @@ class _DeadlineTimer:
             self._function()
 
 
-# The in-flight requests, so another thread (the network watcher) can stop a hung fetch.
+# The in-flight requests to remote servers, so another thread (the network watcher) can stop a
+# hung fetch. A request to an SDK server on this PC is not in the set: the network does not matter to it.
 _active_lock = threading.Lock()
 _active_requests: set[_DeadlineSockets] = set()
 
@@ -525,7 +533,12 @@ def check_url(url: str, policy: NetworkPolicy) -> None:
         # check of the host name still holds.
         return
     for address in _resolve(parts.hostname, port):
-        _check_address(address, policy)
+        try:
+            _check_address(address, policy)
+        except UnsafeRequestError as error:
+            if policy.loopback_only:
+                raise
+            raise PrivateAnswerError(f"{parts.hostname}: {error}") from error
 
 
 def _resolve(host: str, port: int) -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
@@ -583,8 +596,9 @@ def request_json(
     timer.start()  # before the request is registered: an error here leaves nothing behind
     times["started"] = time.monotonic()
     _request.sockets = deadline
-    with _active_lock:
-        _active_requests.add(deadline)
+    if not policy.loopback_only:
+        with _active_lock:
+            _active_requests.add(deadline)
     try:
         with _opener_for(url, policy).open(req, timeout=connect_timeout) as response:
             times["opened"] = time.monotonic()

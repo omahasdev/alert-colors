@@ -205,6 +205,7 @@ explains the order.
 | `after_s` | `30` | Use the next source when the first one had no success for this long. It must be less than `stale_after_s` |
 | `retry_s` | `10` | After a failure, skip that source for this long. Keep it less than `after_s`, so that one timeout does not switch |
 | `retry_max_s` | `120` | The skip time doubles after each failure in a row, up to this value |
+| `cross_check` | none | The type of a second source that is compared with the first one (see below) |
 
 Each `[[failover.token_sources]]` and `[[failover.sources]]` entry is one
 source, in the order of use. It takes the keys of `[source]`, plus these:
@@ -228,6 +229,20 @@ HTTP 429 never switches: the source in use, also a backup, keeps its last
 status for up to `after_s`. A refused token (HTTP 401 or 403) switches at once,
 and that source is skipped for `retry_max_s`. The app tries the first source
 again after each skip time, and goes back to it when it works.
+
+**Compare two sources.** A server can answer normally with old data. Most APIs
+give no time of their data, so a missed alert then shows `clear`. With
+`cross_check = "siren_pp_ua"`, the app also reads that source, not more often
+than the first one, and shows the wider alert of the two. When both cover the
+place, the alert kinds of both count. The rules:
+
+- The source must be one of the sources in use, and not the first one.
+- An oblast-level source (`ubilling`, `alerts_com_ua`) is refused: an alert far
+  away would show as an alert on the place.
+- Data older than `stale_after_s` does not count. When the second source is
+  down, the first one works alone.
+- A source that is stuck on an alert keeps the alert on the LEDs. When the two
+  disagree for more than `stale_after_s`, the log names both.
 
 ## `[[rules]]`: status to scene
 
@@ -310,7 +325,7 @@ folder, the Windows system folder and the SDK folder, never from the folders in
 | `url` | Required | The local Chroma SDK server, `http://localhost:54235/razer/chromasdk` |
 | `devices` | Required | The device kinds to drive, for example `["keyboard", "mouse"]` |
 | `app_title` | Required | The app name that Synapse shows |
-| `heartbeat_interval_s` | Required | Send a heartbeat this often. The SDK closes a session after 15 s without requests |
+| `heartbeat_interval_s` | Required | Send the current effect again this often. It keeps the session open (the SDK closes a session after 15 s without requests), and it colors a device that connected again |
 | `init_delay_s` | Required | Wait this long after a new session, before the first effect |
 | `timeout_s` | Required | The time limit for each step of one request to the SDK. The connection and the answer end after 3 times this value |
 | `reopen_attempts` | 3 | When a session refuses a connection, open a new session at once this many times before the backend retry gap. The SDK gives each session a random port, and its host stops when Windows reserved that port |

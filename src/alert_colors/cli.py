@@ -48,7 +48,15 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {"run": _run, "stop": _stop, "check": _check, "status": _status,
                 "devices": _devices, "preview": _preview, "tune": _tune,
                 "region": _region, "token": _token}
-    return handlers[args.command](app, args)
+    if args.command != "run":
+        return handlers[args.command](app, args)
+    try:
+        return _run(app, args)
+    except Exception:  # noqa: BLE001
+        # The exe has no console: an error that leaves main() opens a dialog, and the process
+        # stays until someone closes it. The log and an exit code are better for a service.
+        log.critical("the app stops after an error", exc_info=True)
+        return 1
 
 
 # Logoff and shutdown: Windows ends the process soon after it tells it (approximately 5 s).
@@ -149,6 +157,7 @@ def _check(app: App, args: argparse.Namespace) -> int:
         app.settings()
         entries = app.lighting_entries()
         sources = app.check_sources()
+        app.cross_check(app.alert_source())
     except Exception as error:  # noqa: BLE001  report every kind of config fault
         print(f"CHECK FAILED: {type(error).__name__}: {error}")
         return 1

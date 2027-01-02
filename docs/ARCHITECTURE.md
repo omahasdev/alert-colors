@@ -56,6 +56,8 @@ boxes are the engine. **Dashed** boxes are outside the app.
 | `frame.py` | `Frame` | An effect at one moment, with brightness and color correction |
 | `lighting/` | `LightingBackend` | `show(frame)`, `release()`: `console` (always in the build), `aura_sdk`, `razer_chroma` |
 | `outputs.py` | `BackendWorker` | One thread for each backend, newest frame wins, retry |
+| `supervisor.py` | `Watch` | Notices a thread that hangs, logs where it waits, and replaces it when that is safe |
+| `sources/cross_check.py` | `CrossCheck` | Compares a second source with the first one |
 | `daemon.py` | `Daemon` | Poller thread with backoff, and the render loop |
 | `tuning.py`, `tuner.py` | `TuningWatcher`, `Tuner` | The live tuning file and the configurator page |
 | `http.py` | `request_json` | Network limits: https only, no redirects, no private addresses |
@@ -63,14 +65,30 @@ boxes are the engine. **Dashed** boxes are outside the app.
 | `config.py` | `App` | Builds everything from `config.toml` |
 | `regions.py` | `Place` | The place picker of the setup: search in the region tree of the API |
 
+## When something fails
+
+| What fails | What the app does |
+|---|---|
+| A fetch fails | It keeps the last status for `stale_after_s`, then shows `unknown`, never `clear` |
+| A source answers with old data | `cross_check` compares two sources, and the wider alert shows |
+| A fetch hangs | After `stale_after_s`, a new poller thread continues |
+| A backend raises an error | It releases the LEDs and tries again after `backend_retry_s` |
+| A backend call hangs | After `backend_close_timeout_s`, it logs the place. A backend with `replace_when_hung` gets a new object on a new thread |
+| One Razer device refuses the color | The other devices go on, and the device is tried again |
+| The display loop raises an error | It logs the error and goes on. After `stale_after_s` of errors, it releases the LEDs and exits |
+
+A backend must not ignore an error code of its SDK: log it when it changes.
+
 ## Add your own
 
 Write one module and register it by name:
 
 - **A JSON API:** `sources/<name>.py` with `register_preset("<name>", DEFAULTS)`.
+  If the API knows only the oblast, add `oblast_level=True`.
   Then add the name to `sources.OPTIONAL_MODULES`.
 - **A non-JSON API:** a source class with `@SOURCES.register("<name>")`.
 - **A lighting system** (OpenRGB, Corsair, Philips Hue): `lighting/<name>.py` with
   `@BACKENDS.register("<name>")`. Then add the name to `lighting.MODULE_NEEDS`.
+  With `replace_when_hung = True`, it must also have `abandon()` (see `lighting/base.py`).
 - **An effect:** a class with `@effect("<name>", "<title>", [params])` in
   `effects.py`. The configurator shows its form automatically.

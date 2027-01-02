@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from alert_colors import regions
-from alert_colors.daemon import OFFLINE_LOG_REPEAT_S, Daemon, DaemonSettings
+from alert_colors.daemon import REPEAT_LOG_S, Daemon, DaemonSettings
 from alert_colors.domain import AlertStatus, Coverage
 from alert_colors.http import NameResolutionError
 from alert_colors.policy import Policy
@@ -89,12 +89,12 @@ def test_a_long_no_network_failure_is_logged_again(caplog):
                     monotonic=lambda: clock["t"])
     caplog.set_level(logging.WARNING, logger="alert_colors.daemon")
     t = 0.0
-    while t <= 2 * OFFLINE_LOG_REPEAT_S:
+    while t <= 2 * REPEAT_LOG_S:
         clock["t"] = t
         daemon.poll_once()
         t += OFFLINE_S
     warnings = [r.getMessage() for r in caplog.records]
-    assert len(warnings) == 3  # the start, then one line each OFFLINE_LOG_REPEAT_S
+    assert len(warnings) == 3  # the start, then one line each REPEAT_LOG_S
     assert "still fails after" in warnings[1]
 
 

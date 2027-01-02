@@ -8,6 +8,7 @@ import os
 import logging.handlers
 import sys
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,18 +17,19 @@ from .daemon import Daemon, DaemonSettings
 from . import user_env
 from .domain import FULL_BRIGHTNESS
 from .lighting import AVAILABLE_MODULES, BACKENDS, LightingBackend
+from .lighting.base import DEFAULT_RECLAIM_AFTER_WAKE_S
 from .outputs import NO_CORRECTION, BackendWorker
 from .policy import Policy
 from .scenes import Scene, build_scenes
 from .tuning import TuningWatcher, resolve_path
 from .sources import SOURCES, AlertSource
+from .sources.cross_check import CrossCheck
 from .sources.failover import FailoverSource, Member
-from .sources.preset import TOKENS, NotConfiguredError
+from .sources.preset import OBLAST_LEVEL, TOKENS, NotConfiguredError
 
 DEFAULT_CONFIG = Path("config.toml")
 # Take the LEDs again (see power_events.py): for a config without these keys.
 DEFAULT_RECLAIM_INTERVAL_S = 300.0  # a fallback for takeovers without a wake event
-DEFAULT_RECLAIM_AFTER_WAKE_S = 60.0  # the ASUS service can apply its profile some seconds after the event
 DEFAULT_RECLAIM_STEP_S = 5.0
 # A new process with one of these names takes the LEDs back (see process_events.py).
 DEFAULT_VENDOR_PROCESSES = ("ArmouryCrate.exe", "LightingService.exe", "AacAmbientLighting.exe")
@@ -179,6 +181,52 @@ class App:
             offline_retry_s=self.offline_retry_s(),
         )
 
+    def cross_check(self, source: AlertSource) -> CrossCheck | None:
+        """[failover] cross_check: the type of a second source that is compared with the
+        first one (see sources/cross_check.py). `source` is the source of the daemon."""
+        wanted = self.raw.get("failover", {}).get("cross_check")
+        if not wanted:
+            return None
+        if wanted in OBLAST_LEVEL:
+            raise ValueError(f"[failover] cross_check: {wanted!r} knows only the oblast, so an alert far away "
+                             "would show as an alert here. Use a source with the city level")
+        # The real first source of the daemon: alert_source() skips entries that cannot start.
+        first = source.primary.name if isinstance(source, FailoverSource) else source.name
+        if wanted == first:
+            log.info("cross-check: %r is the first source already, so there is nothing to compare", wanted)
+            return None
+        if wanted in self.token_entries()[1]:
+            log.warning("cross-check not used: no token saved for %r (setup.cmd token)", wanted)
+            return None
+        chain = self.source_chain()
+        intervals = {e["type"]: interval for e, interval in reversed(chain)}
+        entry = next((e for e, _interval in chain if e["type"] == wanted), None)
+        if entry is None:
+            raise ValueError(f"[failover] cross_check: {wanted!r} is not one of the sources in use: "
+                             f"{', '.join(e['type'] for e, _ in chain)}")
+        try:
+            second = SOURCES.create(entry["type"], entry)
+        except NotConfiguredError as error:
+            log.warning("cross-check not used: %s", error)
+            return None
+        settings = self.settings()
+        return CrossCheck(
+            source=second,
+            # Not more often than the first source: more data would not be compared with anything.
+            interval_s=max(intervals.get(first, 0.0), intervals[wanted], settings.poll_interval_s),
+            backoff_max_s=settings.backoff_max_s,
+            stale_after_s=settings.stale_after_s,
+            in_use=_active_name(source),
+        )
+
+    def _cross_check_or_none(self, source: AlertSource) -> CrossCheck | None:
+        """A wrong cross_check must not stop the alerts; `check` refuses it before an install."""
+        try:
+            return self.cross_check(source)
+        except Exception as error:  # noqa: BLE001
+            log.error("cross-check not used: %s", error)
+            return None
+
     def offline_retry_s(self) -> float:
         """[source] offline_retry_s: the retry when this PC has no network; 0 (or less): off."""
         return max(0.0, float(self.raw["source"].get("offline_retry_s", DEFAULT_OFFLINE_RETRY_S)))
@@ -235,6 +283,7 @@ class App:
                 close_timeout_s=float(display["backend_close_timeout_s"]),
                 brightness=float(entry.get("brightness", FULL_BRIGHTNESS)),
                 correction=_correction(entry),
+                rebuild=lambda entry=entry: BACKENDS.create(entry["type"], entry),
             )
             for entry in self.lighting_entries(dry_run)
         ]
@@ -259,9 +308,12 @@ class App:
 
     def daemon(self, dry_run: bool = False) -> Daemon:
         outputs = self.outputs(dry_run)
+        source = self.alert_source()
         from . import http  # imported here: hardening has already run before ssl loads
-        return Daemon(
-            source=self.alert_source(),
+        daemon = Daemon(
+            source=source,
+            rebuild_source=self.alert_source,
+            cross_check=self._cross_check_or_none(source),
             policy=self.policy(),
             scenes=self.scenes(),
             outputs=outputs,
@@ -270,6 +322,9 @@ class App:
             abort_requests=http.abort_active_requests,
             fast_fail=http.fast_fail,
         )
+        if daemon.cross_check is not None:  # also right after a new poller got a new source
+            daemon.cross_check.in_use = lambda: _active_name(daemon.source)()
+        return daemon
 
     def vendor_watch(self) -> tuple[list[str], float]:
         """The vendor process names to watch, and how often to read the process list."""
@@ -340,6 +395,10 @@ def user_log_path(file_name: str) -> Path | None:
     if sys.platform != "win32" or not local or ctypes.windll.shell32.IsUserAnAdmin():
         return None
     return Path(local) / USER_LOG_FOLDER / Path(file_name).name
+
+
+def _active_name(source: AlertSource) -> Callable[[], str]:
+    return getattr(source, "active_name", lambda: source.name)
 
 
 RGB_CHANNELS = 3

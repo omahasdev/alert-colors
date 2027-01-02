@@ -124,6 +124,10 @@ class FailoverSource:
     def members(self) -> list[Member]:
         return [self.primary, *self.fallbacks]
 
+    def active_name(self) -> str:
+        """The source whose data is in use."""
+        return self._active
+
     def retry_now(self) -> None:
         """The network changed: at the next fetch, try the failed sources again.
         Another thread can call it: the fetch thread does the change."""

@@ -110,9 +110,29 @@ def test_razer_unchanged_color_sends_nothing_before_the_heartbeat(chroma):
     assert len(chroma.calls) == 2
 
 
-def test_razer_unchanged_color_sends_a_heartbeat_after_the_interval(chroma):
+def test_razer_steady_device_gets_its_color_again_while_an_other_device_changes(chroma, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(razer_chroma.time, "monotonic", lambda: clock[0])
+    backend = razer(devices=("keyboard", "mouse"), heartbeat_s=2.0)
+    steady = static(RED)
+    for step in range(3):  # the keyboard effect changes with each frame, the mouse effect does not
+        clock[0] = float(step)
+        monkeypatch.setattr(backend, "_effect", lambda frame, device, step=step:
+                            {"step": step} if device == "keyboard" else steady)
+        backend.show(solid(RED))
+    assert chroma.methods().count(("PUT", f"{SESSION_URI}/keyboard")) == 3
+    assert chroma.methods().count(("PUT", f"{SESSION_URI}/mouse")) == 2  # the first frame, then after 2 s
+
+
+def test_razer_unchanged_color_is_sent_again_after_the_interval(chroma):
     backend = razer(heartbeat_s=AT_ONCE_S)
     backend.show(solid(RED))
+    backend.show(solid(RED))
+    assert chroma.calls[1:] == [("PUT", f"{SESSION_URI}/mouse", static(RED), TIMEOUT_S)] * 2
+
+
+def test_razer_without_devices_keeps_the_session_with_a_heartbeat(chroma):
+    backend = razer(devices=(), heartbeat_s=AT_ONCE_S)
     backend.show(solid(RED))
     assert chroma.methods()[-1] == ("PUT", f"{SESSION_URI}/heartbeat")
 

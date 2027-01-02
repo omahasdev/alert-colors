@@ -32,4 +32,4 @@ DEFAULTS = {
     "time": {"format": "%Y-%m-%d %H:%M:%S", "timezone": "Europe/Kyiv"},
 }
 
-register_preset("ubilling", DEFAULTS, aliases={"region": "oblast_name"})
+register_preset("ubilling", DEFAULTS, aliases={"region": "oblast_name"}, oblast_level=True)

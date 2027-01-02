@@ -54,6 +54,10 @@ oblast_name = ""              # the oblast name: for ubilling, and for "partial"
 after_s = 30                  # must be less than stale_after_s, or the LEDs show "unknown" first
 retry_s = 10                  # less than after_s: one timeout of [source] does not switch
 retry_max_s = 120
+# A server can answer normally with old data, and then a missed alert shows "clear".
+# Name one more source of the list above with the city level: the app compares it with
+# the first source, and an alert of either one shows. Useful with a saved token.
+# cross_check = "siren_pp_ua"
 
 # Services with a token, best first. Without this list, the app uses this
 # default. A service without a saved token is not used, and that is no error.
